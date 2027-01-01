@@ -4,6 +4,7 @@
 //!   - Trang dạng truyenggvn.com: /truyen-tranh/<tên>-<id>  (chương: <tên>-<id>-chap-N.html)
 //!   - mangapill.com: /manga/<id>/<tên>  (chương: /chapters/<id>-<mã>/<tên>-chapter-N)
 //!   - manhuagui.com: /comic/<id>/  (chương: /comic/<id>/<mã>.html)
+//!   - mycomic.com: /comics/<id>  (chương: /chapters/<mã>)
 //!   - Trang Blogger (vd. pokemonspecial.com): liệt kê bài viết qua feed JSON của Blogger
 //!
 //! Từ chối:
@@ -30,13 +31,14 @@ pub enum Kind {
     Truyenggvn { sid: String },
     Mangapill,
     Manhuagui,
+    Mycomic,
 }
 
 impl Kind {
     /// Giới hạn số ảnh tải cùng lúc với trang hay chặn IP tải nhanh.
     pub fn max_workers(&self) -> usize {
         match self {
-            Kind::Manhuagui => 2,
+            Kind::Manhuagui | Kind::Mycomic => 2,
             _ => usize::MAX,
         }
     }
@@ -102,6 +104,19 @@ pub fn get_bytes(http: &Client, url: &str, referer: Option<&str>) -> Result<Vec<
                 Ok(b) => return Ok(b.to_vec()),
                 Err(e) => last = tf!("lỗi đọc dữ liệu: {e}", "read error: {e}"),
             },
+            // Cloudflare chặn hoặc bắt xác minh trình duyệt: thử lại cũng vô ích, phần mềm không vượt lớp này
+            Ok(resp)
+                if resp.status() == StatusCode::FORBIDDEN
+                    && resp.headers().get("server").is_some_and(|v| v == "cloudflare") =>
+            {
+                return Err(GetErr::Other(
+                    t(
+                        "trang web dùng Cloudflare và đang chặn phần mềm tải tự động (403)",
+                        "the site uses Cloudflare and is blocking automated downloads (403)",
+                    )
+                    .into(),
+                ));
+            }
             Ok(resp) => last = format!("HTTP {}", resp.status()),
             Err(e) => last = tf!("lỗi kết nối: {e}", "connection error: {e}"),
         }
@@ -123,6 +138,8 @@ static MANGAPILL_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"^/(?:manga/(\d+)(?:/[^/]*)?|chapters/(\d+)-\d+(?:/[^/]*)?)/?$").unwrap());
 
 static MANHUAGUI_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^/comic/(\d+)(?:/(?:\d+\.html)?)?$").unwrap());
+
+static MYCOMIC_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^(/cn)?/comics/(\d+)/?$").unwrap());
 
 /// Kiểm tra URL: trả về thông tin truyện + danh sách chương, hoặc lý do không tải được.
 pub fn inspect(http: &Client, input: &str) -> Result<Series, String> {
@@ -179,13 +196,25 @@ pub fn inspect(http: &Client, input: &str) -> Result<Series, String> {
         return inspect_manhuagui(http, &format!("https://{sub}.manhuagui.com"), &c[1]);
     }
 
+    if matches!(host.as_str(), "mycomic.com" | "www.mycomic.com") {
+        let Some(c) = MYCOMIC_RE.captures(url.path()) else {
+            return Err(t(
+                "Hãy dán link trang truyện, vd. https://mycomic.com/comics/<số>",
+                "Paste a comic page link, e.g. https://mycomic.com/comics/<number>",
+            )
+            .into());
+        };
+        let lang = c.get(1).map_or("", |m| m.as_str());
+        return inspect_mycomic(http, lang, &c[2]);
+    }
+
     match inspect_blogger(http, &url) {
         Ok(s) => Ok(s),
         Err(BloggerErr::NotBlogger) => Err(tf!(
             "Chưa hỗ trợ trang {host}.\nHiện hỗ trợ: các trang dạng truyenggvn.com (/truyen-tranh/...), mangapill.com, \
-             manhuagui.com và các trang chạy trên Blogger (vd. pokemonspecial.com).",
+             manhuagui.com, mycomic.com và các trang chạy trên Blogger (vd. pokemonspecial.com).",
             "{host} is not supported yet.\nSupported: sites like truyenggvn.com (/truyen-tranh/...), mangapill.com, \
-             manhuagui.com and sites running on Blogger (e.g. pokemonspecial.com)."
+             manhuagui.com, mycomic.com and sites running on Blogger (e.g. pokemonspecial.com)."
         )),
         Err(BloggerErr::Failed(e)) => Err(e),
     }
@@ -376,10 +405,11 @@ fn mangapill_chapters(doc: &Html, origin: &str, id: &str) -> Vec<Chapter> {
         .collect()
 }
 
-fn mangapill_images(html: &str, page_url: &str) -> Vec<String> {
+/// Ảnh khớp `selector`, theo thứ tự trong trang (ưu tiên data-src)
+fn selected_images(html: &str, page_url: &str, selector: &str) -> Vec<String> {
     let doc = Html::parse_document(html);
     let base = Url::parse(page_url).ok();
-    doc.select(&Selector::parse("img.js-page").unwrap())
+    doc.select(&Selector::parse(selector).unwrap())
         .filter_map(|img| img.value().attr("data-src").or_else(|| img.value().attr("src")))
         .filter_map(|src| base.as_ref()?.join(src.trim()).ok())
         .map(|u| u.to_string())
@@ -498,6 +528,60 @@ fn manhuagui_data(html: &str) -> Option<Vec<String>> {
             Some(u.to_string())
         })
         .collect()
+}
+
+// ------------------------------------------------------------------ mycomic
+
+fn inspect_mycomic(http: &Client, lang: &str, id: &str) -> Result<Series, String> {
+    let origin = "https://mycomic.com";
+    let html = get_series_page(http, origin, &format!("{origin}{lang}/comics/{id}"))?;
+    let doc = Html::parse_document(&html);
+    let chapters = mycomic_chapters(&doc, &format!("{origin}{lang}"));
+    if chapters.is_empty() {
+        return Err(no_chapters());
+    }
+    Ok(Series {
+        title: first_text(&doc, "div[data-flux-card] div[data-flux-heading]")
+            .or_else(|| meta(&doc, "og:title"))
+            .unwrap_or_else(|| "Truyện".into()),
+        site: "mycomic.com".into(),
+        kind: Kind::Mycomic,
+        referer: format!("{origin}/"),
+        chapters,
+    })
+}
+
+/// Mỗi nhóm chương là một khối có x-data="{ ... chapters: [{"id":1,"title":"..."}, ...] }", xếp từ mới đến cũ.
+fn mycomic_chapters(doc: &Html, base: &str) -> Vec<Chapter> {
+    let name_sel = Selector::parse("div > div:first-child > div:first-child").unwrap();
+    let (mut ids, mut titles) = (HashSet::new(), HashSet::new());
+    let mut out = Vec::new();
+    for el in doc.select(&Selector::parse("[x-data]").unwrap()) {
+        let data = el.value().attr("x-data").unwrap_or("");
+        let Some((_, list)) = data.split_once("chapters: ") else { continue };
+        // chỉ đọc giá trị JSON đầu tiên, phần mã phía sau bỏ qua
+        let Some(Ok(Value::Array(list))) = serde_json::Deserializer::from_str(list).into_iter::<Value>().next() else {
+            continue;
+        };
+        let group = el
+            .select(&name_sel)
+            .next()
+            .map(|e| e.text().collect::<String>().split_whitespace().collect::<Vec<_>>().join(" "))
+            .unwrap_or_default();
+        for c in list.iter().rev() {
+            let Some(cid) = c["id"].as_u64() else { continue };
+            if !ids.insert(cid) {
+                continue;
+            }
+            let mut title = c["title"].as_str().unwrap_or("").trim().to_string();
+            // trùng tên thì thêm mã, nếu không file sau sẽ bị coi là đã có và bỏ qua
+            if title.is_empty() || !titles.insert(title.clone()) {
+                title = format!("{title} ({cid})").trim().to_string();
+            }
+            out.push(Chapter { title, url: format!("{base}/chapters/{cid}"), group: group.clone(), number: String::new() });
+        }
+    }
+    out
 }
 
 // ------------------------------------------------------------------ Blogger
@@ -709,7 +793,7 @@ fn blogger_images(html: &str, page_url: &str) -> Vec<String> {
 
 /// Danh sách URL ảnh của một chương, theo thứ tự.
 pub fn chapter_images(http: &Client, series: &Series, ch: &Chapter) -> Result<Vec<String>, String> {
-    if matches!(series.kind, Kind::Manhuagui) {
+    if matches!(series.kind, Kind::Manhuagui | Kind::Mycomic) {
         sleep(Duration::from_secs(2)); // mở trang chương quá nhanh sẽ bị chặn IP
     }
     let html = get_text(http, &ch.url, Some(&series.referer)).map_err(|e| match e {
@@ -718,7 +802,8 @@ pub fn chapter_images(http: &Client, series: &Series, ch: &Chapter) -> Result<Ve
     })?;
     let imgs = match &series.kind {
         Kind::Blogger => blogger_images(&html, &ch.url),
-        Kind::Mangapill => mangapill_images(&html, &ch.url),
+        Kind::Mangapill => selected_images(&html, &ch.url, "img.js-page"),
+        Kind::Mycomic => selected_images(&html, &ch.url, "img[x-ref]"),
         Kind::Manhuagui => manhuagui_images(&html),
         Kind::Truyenggvn { sid } => {
             let slug = Regex::new(r"-chap-([^/]+?)\.html")
@@ -771,6 +856,32 @@ mod tests {
         assert_eq!(&c["sid"], "5804");
         let c = TRUYENGGVN_RE.captures("/truyen-tranh/vua-tro-choi-full-mau-4813").unwrap();
         assert_eq!(&c["sid"], "4813");
+    }
+
+    #[test]
+    fn mycomic_parse() {
+        let c = MYCOMIC_RE.captures("/comics/8647").unwrap();
+        assert!(c.get(1).is_none() && &c[2] == "8647");
+        assert_eq!(&MYCOMIC_RE.captures("/cn/comics/8647/").unwrap()[1], "/cn");
+
+        let doc = Html::parse_document(
+            r#"<div data-flux-card><div data-flux-heading>Tên</div></div>
+               <div><div x-data="{ open: false }"></div>
+               <div x-data="{ chapters: [{&quot;id&quot;:12,&quot;title&quot;:&quot;第02話 [}]&quot;},{&quot;id&quot;:11,&quot;title&quot;:&quot;第01話&quot;}], desc: true }">
+                 <div><div> 單話 </div><div>x</div></div></div>
+               <div x-data="{ chapters: [{&quot;id&quot;:20,&quot;title&quot;:&quot;第01話&quot;}] }">
+                 <div><div>番外</div></div></div></div>"#,
+        );
+        let got = mycomic_chapters(&doc, "https://mycomic.com");
+        assert_eq!(got[0].url, "https://mycomic.com/chapters/11");
+        let got: Vec<_> = got.iter().map(|c| (c.group.as_str(), c.title.as_str())).collect();
+        assert_eq!(got, [("單話", "第01話"), ("單話", "第02話 [}]"), ("番外", "第01話 (20)")]);
+
+        let html = r#"<img src="/logo.png"><img x-ref="a" src="https://cdn.example/1.jpg"><img x-ref="b" src="x" data-src="https://cdn.example/2.jpg">"#;
+        assert_eq!(
+            selected_images(html, "https://mycomic.com/chapters/11", "img[x-ref]"),
+            ["https://cdn.example/1.jpg", "https://cdn.example/2.jpg"]
+        );
     }
 
     #[test]
@@ -848,7 +959,7 @@ mod tests {
         let html = r#"<img src="/logo.png"><img class="js-page" data-src="https://cdn.example/2/1.jpeg">
                       <img class="js-page" data-src="https://cdn.example/2/2.jpeg">"#;
         assert_eq!(
-            mangapill_images(html, "https://mangapill.com/chapters/7-10002000/x"),
+            selected_images(html, "https://mangapill.com/chapters/7-10002000/x", "img.js-page"),
             ["https://cdn.example/2/1.jpeg", "https://cdn.example/2/2.jpeg"]
         );
     }

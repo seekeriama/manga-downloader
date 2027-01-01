@@ -41,6 +41,7 @@ Nên phần tải vẫn do `cbz_downloader.exe` làm, trình duyệt chỉ là g
 | truyenggvn.com (và các trang cùng cấu trúc `/truyen-tranh/<tên>-<số>`) | Dán link trang truyện hoặc link một chương bất kỳ |
 | mangapill.com | Dán link trang truyện (`/manga/<số>/<tên>`) hoặc link một chương bất kỳ |
 | manhuagui.com (www, tw) | Dán link trang truyện (`/comic/<số>/`) hoặc link một chương. Tự tải chậm lại (tối đa 2 ảnh cùng lúc) để tránh bị chặn IP. Không tải truyện cần xác nhận 18+ |
+| mycomic.com | Dán link trang truyện (`/comics/<số>`). Trang dùng lớp chống bot của Cloudflare: nếu mạng của bạn bị chặn, phần mềm sẽ báo và không tải được |
 | Các trang chạy trên Blogger, vd. pokemonspecial.com | Dán link trang chủ (tất cả bài) hoặc link `/search/label/<nhãn>` (chỉ nhãn đó) |
 | cuutruyen.net | **Không hỗ trợ**: ảnh bị xáo trộn bằng DRM |
 
