@@ -39,6 +39,7 @@ Nên phần tải vẫn do `cbz_downloader.exe` làm, trình duyệt chỉ là g
 | Trang | Ghi chú |
 |---|---|
 | truyenggvn.com (và các trang cùng cấu trúc `/truyen-tranh/<tên>-<số>`) | Dán link trang truyện hoặc link một chương bất kỳ |
+| mangapill.com | Dán link trang truyện (`/manga/<số>/<tên>`) hoặc link một chương bất kỳ |
 | Các trang chạy trên Blogger, vd. pokemonspecial.com | Dán link trang chủ (tất cả bài) hoặc link `/search/label/<nhãn>` (chỉ nhãn đó) |
 | cuutruyen.net | **Không hỗ trợ**: ảnh bị xáo trộn bằng DRM |
 

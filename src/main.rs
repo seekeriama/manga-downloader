@@ -316,8 +316,8 @@ impl App {
         match &self.status {
             Status::Idle => {
                 ui.weak(t(
-                    "Hỗ trợ: các trang dạng truyenggvn.com và các trang Blogger (vd. pokemonspecial.com).",
-                    "Supported: sites like truyenggvn.com and Blogger sites (e.g. pokemonspecial.com).",
+                    "Hỗ trợ: các trang dạng truyenggvn.com, mangapill.com và các trang Blogger (vd. pokemonspecial.com).",
+                    "Supported: sites like truyenggvn.com, mangapill.com and Blogger sites (e.g. pokemonspecial.com).",
                 ));
             }
             Status::Checking => {

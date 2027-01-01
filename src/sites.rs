@@ -2,6 +2,7 @@
 //!
 //! Hỗ trợ:
 //!   - Trang dạng truyenggvn.com: /truyen-tranh/<tên>-<id>  (chương: <tên>-<id>-chap-N.html)
+//!   - mangapill.com: /manga/<id>/<tên>  (chương: /chapters/<id>-<mã>/<tên>-chapter-N)
 //!   - Trang Blogger (vd. pokemonspecial.com): liệt kê bài viết qua feed JSON của Blogger
 //!
 //! Từ chối:
@@ -26,6 +27,7 @@ pub const UA: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.
 pub enum Kind {
     Blogger,
     Truyenggvn { sid: String },
+    Mangapill,
 }
 
 #[derive(Clone, Debug)]
@@ -105,6 +107,9 @@ static TRUYENGGVN_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"^(?P<series>/truyen-tranh/[^/]+?-(?P<sid>\d+))(?:-chap-[^/]+?)?(?:\.html)?/?$").unwrap()
 });
 
+static MANGAPILL_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"^/(?:manga/(\d+)(?:/[^/]*)?|chapters/(\d+)-\d+(?:/[^/]*)?)/?$").unwrap());
+
 /// Kiểm tra URL: trả về thông tin truyện + danh sách chương, hoặc lý do không tải được.
 pub fn inspect(http: &Client, input: &str) -> Result<Series, String> {
     let input = input.trim();
@@ -135,12 +140,24 @@ pub fn inspect(http: &Client, input: &str) -> Result<Series, String> {
         return inspect_truyenggvn(http, &origin, &series_url, &c["sid"]);
     }
 
+    if matches!(host.as_str(), "mangapill.com" | "www.mangapill.com") {
+        let Some(c) = MANGAPILL_RE.captures(url.path()) else {
+            return Err(t(
+                "Hãy dán link trang truyện hoặc link một chương, vd. https://mangapill.com/manga/<số>/<tên>",
+                "Paste a comic page or chapter link, e.g. https://mangapill.com/manga/<number>/<name>",
+            )
+            .into());
+        };
+        let id = c.get(1).or_else(|| c.get(2)).map_or("", |m| m.as_str());
+        return inspect_mangapill(http, &origin(&url), id);
+    }
+
     match inspect_blogger(http, &url) {
         Ok(s) => Ok(s),
         Err(BloggerErr::NotBlogger) => Err(tf!(
-            "Chưa hỗ trợ trang {host}.\nHiện hỗ trợ: các trang dạng truyenggvn.com (/truyen-tranh/...) \
+            "Chưa hỗ trợ trang {host}.\nHiện hỗ trợ: các trang dạng truyenggvn.com (/truyen-tranh/...), mangapill.com \
              và các trang chạy trên Blogger (vd. pokemonspecial.com).",
-            "{host} is not supported yet.\nSupported: sites like truyenggvn.com (/truyen-tranh/...) \
+            "{host} is not supported yet.\nSupported: sites like truyenggvn.com (/truyen-tranh/...), mangapill.com \
              and sites running on Blogger (e.g. pokemonspecial.com)."
         )),
         Err(BloggerErr::Failed(e)) => Err(e),
@@ -165,14 +182,26 @@ fn chap_key(slug: &str) -> (u64, u64) {
     (a, b)
 }
 
-fn inspect_truyenggvn(http: &Client, origin: &str, series_url: &str, sid: &str) -> Result<Series, String> {
-    let html = get_text(http, series_url, Some(&format!("{origin}/"))).map_err(|e| match e {
+fn get_series_page(http: &Client, origin: &str, series_url: &str) -> Result<String, String> {
+    get_text(http, series_url, Some(&format!("{origin}/"))).map_err(|e| match e {
         GetErr::NotFound => {
             t("Trang truyện không tồn tại (404). Kiểm tra lại địa chỉ.", "Comic page not found (404). Check the address.")
                 .to_string()
         }
         GetErr::Other(s) => tf!("Không mở được trang truyện: {s}", "Could not open the comic page: {s}"),
-    })?;
+    })
+}
+
+fn no_chapters() -> String {
+    t(
+        "Mở được trang nhưng không tìm thấy danh sách chương (có thể trang đã đổi cấu trúc).",
+        "The page opened but no chapter list was found (the site may have changed its layout).",
+    )
+    .into()
+}
+
+fn inspect_truyenggvn(http: &Client, origin: &str, series_url: &str, sid: &str) -> Result<Series, String> {
+    let html = get_series_page(http, origin, series_url)?;
     let doc = Html::parse_document(&html);
 
     let path = Url::parse(series_url).map(|u| u.path().to_string()).unwrap_or_default();
@@ -191,11 +220,7 @@ fn inspect_truyenggvn(http: &Client, origin: &str, series_url: &str, sid: &str) 
         }
     }
     if slugs.is_empty() {
-        return Err(t(
-            "Mở được trang nhưng không tìm thấy danh sách chương (có thể trang đã đổi cấu trúc).",
-            "The page opened but no chapter list was found (the site may have changed its layout).",
-        )
-        .into());
+        return Err(no_chapters());
     }
 
     let title = first_text(&doc, "h1")
@@ -267,6 +292,71 @@ fn truyenggvn_images(html: &str, page_url: &str, sid: &str, slug: &str) -> Vec<S
         found.entry(m[1].parse().unwrap_or(0)).or_insert(m[0].to_string());
     }
     found.into_values().collect()
+}
+
+// ------------------------------------------------------------------ mangapill
+
+fn inspect_mangapill(http: &Client, origin: &str, id: &str) -> Result<Series, String> {
+    // trang tự chuyển hướng /manga/<id> sang địa chỉ đầy đủ có tên truyện
+    let html = get_series_page(http, origin, &format!("{origin}/manga/{id}"))?;
+    let doc = Html::parse_document(&html);
+    let chapters = mangapill_chapters(&doc, origin, id);
+    if chapters.is_empty() {
+        return Err(no_chapters());
+    }
+    Ok(Series {
+        title: first_text(&doc, "h1").or_else(|| meta(&doc, "og:title")).unwrap_or_else(|| "Truyện".into()),
+        site: "mangapill.com".into(),
+        kind: Kind::Mangapill,
+        referer: format!("{origin}/"),
+        chapters,
+    })
+}
+
+/// Danh sách chương, từ cũ đến mới. Mã trong link (vd. 10090100 = chương 90.1) tăng dần theo số chương.
+fn mangapill_chapters(doc: &Html, origin: &str, id: &str) -> Vec<Chapter> {
+    let link_re = Regex::new(&format!(r"^(?:https?://[^/]+)?(/chapters/{id}-(\d+)(?:/.*)?)$")).unwrap();
+    let num_re = Regex::new(r"^Chapter (\d+)(\.\d+)?$").unwrap();
+    let a_sel = Selector::parse("a[href]").unwrap();
+    let mut links: BTreeMap<u64, (String, String)> = BTreeMap::new();
+    for a in doc.select(&a_sel) {
+        let Some(m) = link_re.captures(a.value().attr("href").unwrap_or("")) else { continue };
+        let Ok(code) = m[2].parse() else { continue };
+        let text = a.text().collect::<String>().split_whitespace().collect::<Vec<_>>().join(" ");
+        links.entry(code).or_insert((text, format!("{origin}{}", &m[1])));
+    }
+
+    let mut seen = HashSet::new();
+    links
+        .into_iter()
+        .map(|(code, (text, url))| {
+            let (mut number, mut title) = match num_re.captures(&text) {
+                Some(c) => {
+                    let n: u64 = c[1].parse().unwrap_or(0);
+                    let frac = c.get(2).map_or("", |f| f.as_str());
+                    (format!("{n:04}{frac}"), format!("Chương {n}{frac}"))
+                }
+                None if text.is_empty() => (String::new(), format!("Chương {code}")),
+                None => (String::new(), text),
+            };
+            // trùng tên thì thêm mã, nếu không file sau sẽ bị coi là đã có và bỏ qua
+            if !seen.insert(title.clone()) {
+                title = format!("{title} ({code})");
+                number.clear();
+            }
+            Chapter { title, url, group: String::new(), number }
+        })
+        .collect()
+}
+
+fn mangapill_images(html: &str, page_url: &str) -> Vec<String> {
+    let doc = Html::parse_document(html);
+    let base = Url::parse(page_url).ok();
+    doc.select(&Selector::parse("img.js-page").unwrap())
+        .filter_map(|img| img.value().attr("data-src").or_else(|| img.value().attr("src")))
+        .filter_map(|src| base.as_ref()?.join(src.trim()).ok())
+        .map(|u| u.to_string())
+        .collect()
 }
 
 // ------------------------------------------------------------------ Blogger
@@ -484,6 +574,7 @@ pub fn chapter_images(http: &Client, series: &Series, ch: &Chapter) -> Result<Ve
     })?;
     let imgs = match &series.kind {
         Kind::Blogger => blogger_images(&html, &ch.url),
+        Kind::Mangapill => mangapill_images(&html, &ch.url),
         Kind::Truyenggvn { sid } => {
             let slug = Regex::new(r"-chap-([^/]+?)\.html")
                 .unwrap()
@@ -535,5 +626,40 @@ mod tests {
         assert_eq!(&c["sid"], "5804");
         let c = TRUYENGGVN_RE.captures("/truyen-tranh/vua-tro-choi-full-mau-4813").unwrap();
         assert_eq!(&c["sid"], "4813");
+    }
+
+    #[test]
+    fn mangapill_route() {
+        let c = MANGAPILL_RE.captures("/manga/6218/samurai-deeper-kyou").unwrap();
+        assert_eq!(&c[1], "6218");
+        let c = MANGAPILL_RE.captures("/chapters/6218-10090100/samurai-deeper-kyou-chapter-90.1").unwrap();
+        assert_eq!(&c[2], "6218");
+        assert!(MANGAPILL_RE.is_match("/manga/6218"));
+        assert!(!MANGAPILL_RE.is_match("/chapters"));
+    }
+
+    #[test]
+    fn mangapill_parse() {
+        let doc = Html::parse_document(
+            r#"<a href="/chapters">Recent</a>
+               <a href="/chapters/7-10010000/x-chapter-10">Chapter 10</a>
+               <a href="/chapters/7-10002500/x-chapter-2.5"> Chapter 2.5 </a>
+               <a href="/chapters/7-10002000/x-chapter-2">Chapter 2</a>
+               <a href="/chapters/7-20002000/x-chapter-2">Chapter 2</a>
+               <a href="/chapters/8-10001000/y-chapter-1">Chapter 1</a>"#,
+        );
+        let got = mangapill_chapters(&doc, "https://mangapill.com", "7");
+        let got: Vec<_> = got.iter().map(|c| (c.title.as_str(), c.number.as_str())).collect();
+        assert_eq!(
+            got,
+            [("Chương 2", "0002"), ("Chương 2.5", "0002.5"), ("Chương 10", "0010"), ("Chương 2 (20002000)", "")]
+        );
+
+        let html = r#"<img src="/logo.png"><img class="js-page" data-src="https://cdn.example/2/1.jpeg">
+                      <img class="js-page" data-src="https://cdn.example/2/2.jpeg">"#;
+        assert_eq!(
+            mangapill_images(html, "https://mangapill.com/chapters/7-10002000/x"),
+            ["https://cdn.example/2/1.jpeg", "https://cdn.example/2/2.jpeg"]
+        );
     }
 }
