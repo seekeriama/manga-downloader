@@ -216,7 +216,8 @@ fn chapter_label(ch: &Chapter) -> String {
 /// Tải một chương: trả về ảnh đã lọc + ghi chú.
 fn load_chapter(http: &Client, job: &Job, ch: &Chapter, ctx: &Ctx) -> Result<(Vec<Page>, String), String> {
     let urls = chapter_images(http, &job.series, ch)?;
-    let pages = fetch_pages(http, &urls, &job.series.referer, job.workers, ctx)?;
+    let workers = job.workers.min(job.series.kind.max_workers());
+    let pages = fetch_pages(http, &urls, &job.series.referer, workers, ctx)?;
     let (kept, removed, all_matched) = filter_ads(pages, &job.ad);
     let mut note = tf!("{} trang", "{} pages", kept.len());
     if all_matched {
